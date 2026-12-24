@@ -282,6 +282,7 @@ type Association struct {
 	myNextRSN           uint32
 	reconfigs           map[uint32]*chunkReconfig
 	pendingStreamResets []uint16
+	resettingStreams    map[uint16]*Stream // streams of the outstanding request
 	reconfigRequests    map[uint32]*paramOutgoingResetRequest
 
 	// Non-RFC internal data
@@ -1505,6 +1506,15 @@ func (a *Association) gatherOutboundDataAndReconfigPackets(
 			count := min(len(a.pendingStreamResets), 128)
 			sisToReset = append([]uint16(nil), a.pendingStreamResets[:count]...)
 			a.pendingStreamResets = a.pendingStreamResets[count:]
+			// A stream the peer has already reset is gone from a.streams. If its
+			// ID is in use again by the time the response arrives, that's another
+			// Stream, whose sequence numbers must be left alone.
+			a.resettingStreams = map[uint16]*Stream{}
+			for _, id := range sisToReset {
+				if s, ok := a.streams[id]; ok {
+					a.resettingStreams[id] = s
+				}
+			}
 			rsn := a.generateNextRSN()
 			tsn := a.myNextTSN - 1
 			c := &chunkReconfig{
@@ -2345,6 +2355,7 @@ func (a *Association) restartAssociation(candidate restartCookie, init *chunkIni
 	a.pendingInboundMIDs = nil
 	a.resetInboundStreams = nil
 	a.pendingStreamResets = nil
+	a.resettingStreams = nil
 
 	a.myVerificationTag = candidate.LocalTag
 	a.initialTSN, a.myNextTSN = candidate.LocalTSN, candidate.LocalTSN
@@ -4016,7 +4027,7 @@ func (a *Association) resetOutgoingStreamSequenceNumbers(reconfigRequestSequence
 		return
 	}
 	for _, id := range resetRequest.streamIdentifiers {
-		if s, ok := a.streams[id]; ok {
+		if s, ok := a.streams[id]; ok && s == a.resettingStreams[id] {
 			s.resetOutgoingStreamSequenceNumbers()
 		}
 	}

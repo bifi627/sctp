@@ -104,3 +104,44 @@ func TestPendingStreamResetsDiscardedOnPeerRestart(t *testing.T) {
 		&chunkInitCommon{initiateTag: 3, initialTSN: 500}, nil))
 	require.Empty(t, assoc.pendingStreamResets, "old resets must not close streams in the restarted association")
 }
+
+// The peer answered the first request, but the answer was lost: it has already
+// reused the stream ID when the answer to the retransmission arrives.
+func TestStreamResetResponseKeepsReusedStream(t *testing.T) {
+	assoc := createTestAssociation(t, Config{})
+	assoc.setState(established)
+	defer assoc.tReconfig.stop()
+
+	assoc.lock.Lock()
+	defer assoc.lock.Unlock()
+	budget, consumed := int64(1<<30), false
+	reset := func(old *Stream) uint32 {
+		if old != nil {
+			assoc.streams[1] = old
+		}
+		assoc.pendingStreamResets = []uint16{1}
+		require.Len(t, assoc.gatherOutboundDataAndReconfigPackets(nil, &budget, &consumed), 1)
+		require.Len(t, assoc.reconfigs, 1)
+		for rsn := range assoc.reconfigs {
+			return rsn
+		}
+
+		return 0
+	}
+	respond := func(rsn uint32) {
+		_, err := assoc.handleReconfigParam(&paramReconfigResponse{
+			reconfigResponseSequenceNumber: rsn,
+			result:                         reconfigResultSuccessPerformed,
+		})
+		require.NoError(t, err)
+	}
+
+	rsn := reset(nil) // the peer closed first, so the stream is already gone
+	reused := assoc.createStream(1, false)
+	reused.sequenceNumber = 3
+	respond(rsn)
+	require.Equal(t, uint16(3), reused.sequenceNumber, "another stream's response must not touch it")
+
+	respond(reset(reused))
+	require.Zero(t, reused.sequenceNumber, "its own response resets it")
+}
