@@ -283,6 +283,7 @@ type Association struct {
 	reconfigs           map[uint32]*chunkReconfig
 	pendingStreamResets []uint16
 	resettingStreams    map[uint16]*Stream // streams of the outstanding request
+	resetResentAcked    bool               // its last retransmission left after the peer had all its data
 	reconfigRequests    map[uint32]*paramOutgoingResetRequest
 
 	// Non-RFC internal data
@@ -1454,6 +1455,9 @@ func (a *Association) gatherOutboundReconfigPackets(rawPackets [][]byte) [][]byt
 	a.willRetransmitReconfig = false
 	a.log.Debugf("[%s] retransmit %d RECONFIG chunk(s)", a.name, len(a.reconfigs))
 	for _, c := range a.reconfigs {
+		if req, ok := c.paramA.(*paramOutgoingResetRequest); ok {
+			a.resetResentAcked = sna32LTE(req.senderLastTSN, a.cumulativeTSNAckPoint)
+		}
 		p := a.createPacket([]chunk{c})
 		raw, err := a.marshalPacket(p)
 		if err != nil {
@@ -1509,6 +1513,7 @@ func (a *Association) gatherOutboundDataAndReconfigPackets(
 			// A stream the peer has already reset is gone from a.streams. If its
 			// ID is in use again by the time the response arrives, that's another
 			// Stream, whose sequence numbers must be left alone.
+			a.resetResentAcked = false
 			a.resettingStreams = map[uint16]*Stream{}
 			for _, id := range sisToReset {
 				if s, ok := a.streams[id]; ok {
@@ -3994,6 +3999,9 @@ func (a *Association) handleReconfigParam(raw param) (*packet, error) {
 			//   but the corresponding error counters MUST NOT be incremented.
 			if _, ok := a.reconfigs[par.reconfigResponseSequenceNumber]; ok {
 				a.tReconfig.stop()
+				if a.resetResentAcked {
+					a.renumberReconfig(par.reconfigResponseSequenceNumber)
+				}
 				a.tReconfig.start(a.rtoMgr.getRTO())
 			}
 
@@ -4014,6 +4022,28 @@ func (a *Association) handleReconfigParam(raw param) (*packet, error) {
 	default:
 		return nil, fmt.Errorf("%w: %t", ErrParamterType, par)
 	}
+}
+
+// renumberReconfig sends an outstanding request again under a new sequence number.
+//
+// dcSCTP before https://webrtc.googlesource.com/src/+/984973e073 (Chrome 144) repeats its
+// first answer to a sequence number forever, also "In progress" once it has all the data.
+// Only for an answer to a request sent after the peer acknowledged that data: until then
+// the same number is right, as usrsctp may have performed the reset meanwhile, and a second
+// one could hit a stream that reuses the ID.
+//
+// The caller should hold the lock.
+func (a *Association) renumberReconfig(rsn uint32) {
+	c := a.reconfigs[rsn]
+	req, ok := c.paramA.(*paramOutgoingResetRequest)
+	if !ok {
+		return
+	}
+	delete(a.reconfigs, rsn)
+	req.reconfigRequestSequenceNumber = a.generateNextRSN()
+	a.reconfigs[req.reconfigRequestSequenceNumber] = c
+	a.willRetransmitReconfig = true
+	a.awakeWriteLoop()
 }
 
 // The caller should hold the lock.
