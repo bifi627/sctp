@@ -145,3 +145,51 @@ func TestStreamResetResponseKeepsReusedStream(t *testing.T) {
 	respond(reset(reused))
 	require.Zero(t, reused.sequenceNumber, "its own response resets it")
 }
+
+// A peer that cached "In progress" for a sequence number answers it that way forever.
+func TestStreamResetStuckInProgressGetsNewNumber(t *testing.T) {
+	assoc := createTestAssociation(t, Config{})
+	assoc.setState(established)
+	defer assoc.tReconfig.stop()
+
+	assoc.lock.Lock()
+	defer assoc.lock.Unlock()
+	budget, consumed := int64(1<<30), false
+	gather := func() uint32 {
+		require.Len(t, assoc.gatherOutboundDataAndReconfigPackets(nil, &budget, &consumed), 1)
+		require.Len(t, assoc.reconfigs, 1)
+		for rsn := range assoc.reconfigs {
+			return rsn
+		}
+
+		return 0
+	}
+	inProgress := func(rsn uint32) {
+		_, err := assoc.handleReconfigParam(&paramReconfigResponse{
+			reconfigResponseSequenceNumber: rsn,
+			result:                         reconfigResultInProgress,
+		})
+		require.NoError(t, err)
+	}
+
+	assoc.cumulativeTSNAckPoint = assoc.myNextTSN - 2 // the last chunk is not acknowledged
+	assoc.pendingStreamResets = []uint16{1}
+	first := gather()
+	inProgress(first)
+	require.False(t, assoc.willRetransmitReconfig, "the timer sends it again")
+	assoc.willRetransmitReconfig = true
+	require.Equal(t, first, gather())
+	inProgress(first)
+	require.False(t, assoc.willRetransmitReconfig, "sent before the data was acknowledged")
+
+	assoc.cumulativeTSNAckPoint = assoc.myNextTSN - 1
+	assoc.willRetransmitReconfig = true
+	require.Equal(t, first, gather())
+	inProgress(first)
+	require.True(t, assoc.willRetransmitReconfig)
+	next := gather()
+	require.Equal(t, first+1, next)
+	request, ok := assoc.reconfigs[next].paramA.(*paramOutgoingResetRequest)
+	require.True(t, ok)
+	require.Equal(t, []uint16{1}, request.streamIdentifiers)
+}
